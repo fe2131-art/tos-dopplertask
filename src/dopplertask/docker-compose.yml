@@ -1,0 +1,125 @@
+# ============================================================
+# DopplerTask 0.15.0 (#863, wave90 draft)
+# - Upstream image dopplertask/dopplertask:0.15.0 (Hub tag verified
+#   2026-12-18: manifest sha256:7e9eca2da7b1...; amd64
+#   548,001,756 B sha256:5a4705876a1b / arm64 537,486,335 B
+#   sha256:91a0257a1958; pushed 2026-11-14). MIT
+#   (see upstream-LICENSE.txt, 1068 B, sha256 b17cda26...).
+# - Single container, one published port: the web UI (8090
+#   inside the container, server.port=8090 in
+#   backend/src/main/resources/application.properties) at
+#   http://<NAS>:19486/. No external database: the embedded H2
+#   database is the upstream default
+#   (spring.datasource.url=jdbc:h2:~/dopplerdb;AUTO_SERVER=TRUE).
+#   The Dockerfile also EXPOSEs 61617 (broker) but that port
+#   stays container-internal here; the ActiveMQ broker URL in
+#   application.properties is tcp://localhost:61616 and
+#   dopplertask.brokerPort can move it. Neither is published.
+# - Data directory (upstream docs + application.properties):
+#   the H2 database is ~/dopplerdb.mv.db and the credential
+#   encryption key is ~/.dopplertask/encryption.key
+#   (dopplertask.keyFile, default ${user.home}/.dopplertask/
+#   encryption.key; auto-generated at first credential save).
+#   The official docker run mounts a volume at /root because
+#   HOME is /root there. This draft instead sets HOME=/data
+#   and mounts the single appdata volume at /data, so the DB
+#   lands at /data/dopplerdb.mv.db and the key at
+#   /data/.dopplertask/encryption.key.
+#   *** TO COORDINATOR / VERIFICATION WORKER: the HOME=/data
+#   design is PROVISIONAL (task instruction: "要統括判断").
+#   Confirm at boot check that (a) the bundled JVM honours
+#   $HOME for user.home (HotSpot does on Linux, but verify
+#   live), (b) the app writes nothing outside /data except
+#   /tmp, and (c) a restart keeps the DB and the encryption
+#   key. If HOME is not honoured, fall back to mounting the
+#   volume at /root (upstream official path) and re-checking
+#   non-root writability there.
+# - Auth (docs/operations.md "Security" — read before deciding):
+#   WITHOUT a token, anyone who can reach port 8090 can create
+#   and run tasks, and tasks run commands on the machine.
+#   DOPPLERTASK_PERSON_TOKEN requires a token everywhere except
+#   webhooks; DOPPLERTASK_AGENT_TOKEN gives agents their own
+#   token (proposals only, a person approves). OIDC SSO is
+#   optional (DOPPLERTASK_SSO_*). A literal token must NOT be
+#   placed in compose environment (F10), so the wrapper below
+#   generates a random 48-char person token at first boot,
+#   stores it at /data/person-token (mode 600, persists across
+#   restarts so the login survives), and exports it before
+#   exec. The upstream no-login default is never used. The
+#   token is read back from the appdata folder (NAS file
+#   manager) — disclosed in .lang. OIDC SSO and the agent token
+#   are deliberately unset (admin-configured, off by default).
+#   ALTERNATIVE (coordinator decision): ship with no token and
+#   rely on the "unauthenticated, LAN only" disclosure. The
+#   skill allows that only with explicit disclosure, but this
+#   app runs arbitrary commands, so the generated-token design
+#   is the draft default. See research draft § "統括判断".
+# - No HEALTHCHECK in the upstream Dockerfile. The runtime is
+#   alpine:3.24 (+ chromium/chromedriver) with busybox wget,
+#   so the compose uses a wget --spider probe of GET /health
+#   (operations.md: needs no token; answers 503 when the DB
+#   does not answer or the run queue is full — exactly what a
+#   readiness probe wants). TO CONFIRM at boot check: wget
+#   exists in the published image and the probe exits 0 when
+#   healthy / non-zero on 503. NOTE: /dev/tcp does NOT work
+#   here — alpine has ash, not bash.
+# - No secrets are set in environment on purpose: SSO,
+#   DOPPLERTASK_ENCRYPTION_KEY (auto-generated into
+#   /data/.dopplertask/encryption.key), the OpenAI assistant
+#   key (DOPPLERTASK_ASSISTANT_OPENAI_KEY) and SMTP are all
+#   unset; they are admin-configured features, off by default.
+#   DOPPLERTASK_KEEP_RUNS_DAYS is unset (upstream default 0 =
+#   keep every run; the DB grows — disclosed in .lang).
+# - Telemetry / update check: TO CONFIRM. No telemetry or
+#   automatic update check was found in the reviewed upstream
+#   docs (operations.md, quick-start.md, connectors.md) or in
+#   application.properties, and updates are manual
+#   ("run the same line again to update"). A full source grep
+#   is still pending — do NOT claim "no telemetry" as verified
+#   until the verification worker greps the 0.15.0 tree.
+#   The .lang / api_disclosure drafts say so explicitly.
+# - One upgrade-path note (operations.md "Upgrading"): a
+#   pre-0.14.7 database is converted at first start, which
+#   fetches H2 1.4.199 from Maven Central once. A fresh
+#   install has no old database, so no fetch happens; noted
+#   here so the api_disclosure stays honest.
+# ============================================================
+version: "3.8"
+
+services:
+  __APP_ID__:
+    image: dopplertask/dopplertask:0.15.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    environment:
+      - HOME=/data
+      - TZ=Etc/UTC
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__:/data
+    ports:
+      - "19486:8090"
+    user: "1000:1000"
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -e
+        export HOME=/data
+        mkdir -p /data/.dopplertask
+        if [ ! -f /data/person-token ]; then
+          tr -dc 'a-zA-Z0-9' < /dev/urandom | head -c 48 > /data/person-token
+          chmod 600 /data/person-token
+        fi
+        export DOPPLERTASK_PERSON_TOKEN="$$(cat /data/person-token)"
+        exec /opt/dopplertask/bin/dopplertask
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+x-app-meta:
+  web:
+    port: 19486
+    protocol: http
